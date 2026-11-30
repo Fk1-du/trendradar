@@ -1,0 +1,14 @@
+# 统一换行符，避免 Windows 检出后整仓库显示为已修改
+* text=auto eol=lf
+
+# 这些必须在 Windows 上保持 CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制
+*.db binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary

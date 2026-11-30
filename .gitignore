@@ -1,0 +1,23 @@
+# 运行产物（Actions 上无状态，本地也无需入库）
+output/
+_site/
+.vs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# 本地测试工具产物
+catch/
+tools/catch/
+
+# 密钥：任何含 token 的文件都不许进仓库
+.env
+secrets.env
+secrets.local.env
+
+# 系统
+.DS_Store
+Thumbs.db

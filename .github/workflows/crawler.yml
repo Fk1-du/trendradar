@@ -1,0 +1,130 @@
+name: TrendRadar
+
+# 与上游 crawler.yml 的差别（有意为之）：
+#   1. 删掉了上游 7 天试用闸门（满 7 天自动 disable 工作流），否则部署完一周就停
+#   2. 不把 output/*.db commit 回仓库：SQLite 是二进制，每轮提交会让仓库每天涨几十 MB
+#   3. 报告构建产物直接推 Cloudflare Pages，不做 git 提交，仓库保持干净
+#   4. 补了 LITELLM_LOCAL_MODEL_COST_MAP，避免每次运行去 raw.githubusercontent 拉价目表
+
+on:
+  schedule:
+    # 每 2 小时一次（北京时间偶数点 17 分）。错开整点，避开 Actions 排队高峰。
+    # 12 次/天 ≈ 360 次/月，在 Cloudflare Pages 免费额度（500 次部署/月）以内。
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "config/**"
+      - ".github/workflows/crawler.yml"
+
+concurrency:
+  group: trendradar-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # keepalive 步骤需要提交一个时间戳文件
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev
+
+      - name: Crawl + filter + render
+        env:
+          TZ: Asia/Shanghai
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+          GITHUB_ACTIONS: "true"
+          # —— 微信通道（PushPlus / Server酱）——
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_TEMPLATE: ${{ secrets.GENERIC_WEBHOOK_TEMPLATE }}
+          # —— 备用：企业微信群机器人（想让消息进企业微信/微信插件时用）——
+          WEWORK_WEBHOOK_URL: ${{ secrets.WEWORK_WEBHOOK_URL }}
+          WEWORK_MSG_TYPE: ${{ secrets.WEWORK_MSG_TYPE }}
+          # —— 可选：AI 分析（config 里已关，填了 key 才生效）——
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+        run: uv run python -m trendradar
+
+      - name: Stage site for Pages
+        run: |
+          set -e
+          mkdir -p _site
+          if [ -f output/index.html ]; then cp -f output/index.html _site/index.html
+          elif [ -f index.html ]; then cp -f index.html _site/index.html
+          else echo "::warning::没有找到 index.html，跳过 Pages 部署"; fi
+          if [ -d output/html ]; then cp -r output/html _site/html; fi
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ github.run_number }}
+          path: _site
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Check Cloudflare secrets
+        id: cf
+        env:
+          T: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          A: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          P: ${{ secrets.CLOUDFLARE_PROJECT_NAME }}
+        run: |
+          if [ -n "$T" ] && [ -n "$A" ] && [ -n "$P" ] && [ -f _site/index.html ]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Cloudflare 配置齐全，准备部署"
+          else
+            echo "on=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ Cloudflare 配置不全或没有报告，跳过部署"
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.cf.outputs.on == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: >-
+            pages deploy _site
+            --project-name=${{ secrets.CLOUDFLARE_PROJECT_NAME }}
+            --branch=main
+            --commit-dirty=true
+
+      # 公开仓库的 schedule 在 60 天无提交后会被 GitHub 自动停用。
+      # 本仓库不提交数据，所以每 20 天补一个时间戳提交，成本约 1 个字节。
+      - name: Keepalive
+        if: github.event_name == 'schedule'
+        run: |
+          set -e
+          last=$(git log -1 --format=%cs -- .github/keepalive 2>/dev/null || true)
+          today=$(date -u +%F)
+          if [ "$last" = "$today" ]; then echo "今天已保活"; exit 0; fi
+          if [ -n "$last" ]; then
+            age=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+            if [ "$age" -lt 20 ]; then echo "距上次保活 ${age} 天，跳过"; exit 0; fi
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          printf '%s\n' "$today" > .github/keepalive
+          git add .github/keepalive
+          git commit -m "chore: keepalive $today [skip ci]"
+          git push
